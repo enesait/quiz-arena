@@ -2075,6 +2075,23 @@ function fbAuthReady(fn){
   setTimeout(run, 5000);
 }
 
+/* Anonim oturum gerçekten açılana kadar bekler (en fazla ms). Açılamazsa yeniden dener.
+   true = oturum hazır, false = süre doldu. Yeni cihazda ilk girişte bulut okumasının
+   "izin yok" diye reddedilmesini önler. */
+function fbAuthWait(ms){
+  if(!firebaseHazir) return Promise.resolve(false);
+  return new Promise(resolve=>{
+    let done = false, unsub = null, retryT = null, endT = null;
+    const finish = (ok)=>{ if(done) return; done = true; try{ if(unsub) unsub(); }catch(e){} clearInterval(retryT); clearTimeout(endT); resolve(ok); };
+    try{
+      if(firebase.auth().currentUser){ finish(true); return; }
+      unsub = firebase.auth().onAuthStateChanged(u=>{ if(u) finish(true); });
+      retryT = setInterval(()=>{ if(!done && !firebase.auth().currentUser){ firebase.auth().signInAnonymously().catch(()=>{}); } }, 3000);
+      endT = setTimeout(()=>finish(!!firebase.auth().currentUser), ms);
+    }catch(e){ finish(false); }
+  });
+}
+
 /* ---- Acil kısıtlama anahtarı: patron açarsa, dosya açma/indirme/ekleme (maliyetli olan
    kısım) geçici olarak kapanır; yarışma soruları (ucuz, metin ağırlıklı) etkilenmez. ---- */
 let filesDisabled = false;
@@ -2143,8 +2160,14 @@ function authAttachSync(){
     try{ localStorage.setItem(AUTH_KEY, JSON.stringify(authData)); }catch(e){}
     if(document.getElementById("adminBody")) adminRender();
     if(typeof gamesApplyLocks === "function") gamesApplyLocks();
-  }, e=>console.error("Hesap senkronizasyon hatası:", e));
+  }, e=>{
+    console.error("Hesap senkronizasyon hatası:", e);
+    // İzin hatasında Firebase dinleyiciyi kalıcı iptal eder; birkaç kez yeniden bağlanmayı dene.
+    authSyncOn = false;
+    if((authSyncRetry = (authSyncRetry || 0) + 1) <= 5) setTimeout(()=>fbAuthWait(8000).then(()=>authAttachSync()), 4000);
+  });
 }
+let authSyncRetry = 0;
 
 let authData = authLoad();
 function authSave(){
@@ -2163,7 +2186,7 @@ function authSave(){
   return true;
 }
 if(!localStorage.getItem(AUTH_KEY)){ try{ localStorage.setItem(AUTH_KEY, JSON.stringify(authData)); }catch(e){} }
-authAttachSync();
+fbAuthReady(authAttachSync);
 function authGenPw(){
   const chars = "ABCDEFGHJKLMNPRSTUVYZ23456789", buf = new Uint32Array(6); let out = "";
   (window.crypto || window.msCrypto).getRandomValues(buf);
@@ -2270,21 +2293,29 @@ function authMatch(uname, pw){
 }
 // Hatalı girişte: bu cihazın hesap listesi eski olabilir (ör. iPhone'da bulut bağlantısı uykudayken)
 // → güncel listeyi buluttan bir kez çekip yeniden dener.
+// Dönüş: true = liste alındı, false = buluta ulaşıldı ama hesap verisi yok, null = buluta ulaşılamadı
 async function authFetchCloud(){
   if(!firebaseHazir) return false;
-  try{
-    const snap = await Promise.race([
-      fbDb.ref("dkabSorXAuth/accounts").once("value"),
-      new Promise((_, rej)=>setTimeout(()=>rej(new Error("timeout")), 6000))
-    ]);
-    const v = snap.val();
-    if(!v || typeof v !== "object" || !v.patron) return false;
-    v.users = Array.isArray(v.users) ? v.users : [];
-    authData = v;
-    try{ localStorage.setItem(AUTH_KEY, JSON.stringify(authData)); }catch(e){}
-    authData = authLoad();
-    return true;
-  }catch(e){ return false; }
+  for(let attempt = 0; attempt < 2; attempt++){
+    try{
+      await fbAuthWait(12000);
+      const snap = await Promise.race([
+        fbDb.ref("dkabSorXAuth/accounts").once("value"),
+        new Promise((_, rej)=>setTimeout(()=>rej(new Error("timeout")), 12000))
+      ]);
+      const v = snap.val();
+      if(!v || typeof v !== "object" || !v.patron) return false;
+      v.users = Array.isArray(v.users) ? v.users : [];
+      authData = v;
+      try{ localStorage.setItem(AUTH_KEY, JSON.stringify(authData)); }catch(e){}
+      authData = authLoad();
+      return true;
+    }catch(e){
+      console.error("Hesap listesi alınamadı (deneme " + (attempt + 1) + "):", e);
+      if(attempt === 0) await new Promise(r=>setTimeout(r, 1500));
+    }
+  }
+  return null;
 }
 let authBusy = false;
 async function authTryLogin(){
@@ -2295,10 +2326,15 @@ async function authTryLogin(){
   const uname = authNameKey(uEl.value), pw = authNorm(pEl.value);
   authData = authLoad();
   let found = authMatch(uname, pw);
+  let cloudRes;
   if(!found && uname && pw){
     authBusy = true; err.textContent = "Kontrol ediliyor…";
-    try{ if(await authFetchCloud()) found = authMatch(uname, pw); }
+    try{ cloudRes = await authFetchCloud(); if(cloudRes === true) found = authMatch(uname, pw); }
     finally{ authBusy = false; }
+  }
+  if(!found && cloudRes === null){
+    err.textContent = "Bağlantı kuruluyor, birkaç saniye sonra tekrar deneyin.";
+    return;
   }
   if(!found){
     authFails++;
